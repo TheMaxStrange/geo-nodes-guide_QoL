@@ -48,6 +48,14 @@ class GeoNodesGuideState:
 # PREFERENCES
 # ==============================================================================
 
+def redraw_node_editors(context):
+    """Redraw every node editor in every window."""
+    for window in context.window_manager.windows:
+        for area in window.screen.areas:
+            if area.type == 'NODE_EDITOR':
+                area.tag_redraw()
+
+
 def on_preference_changed(self, context):
     """Mark preferences as changed so Blender saves them, like its own settings."""
     context.preferences.is_dirty = True
@@ -56,10 +64,7 @@ def on_preference_changed(self, context):
 def on_guide_scale_changed(self, context):
     """Redraw the node editors so an open guide changes size straight away."""
     on_preference_changed(self, context)
-    for window in context.window_manager.windows:
-        for area in window.screen.areas:
-            if area.type == 'NODE_EDITOR':
-                area.tag_redraw()
+    redraw_node_editors(context)
 
 
 class GEONODESGUIDE_Preferences(AddonPreferences):
@@ -147,6 +152,16 @@ def is_point_on_node(context, point, node):
     """Check if a region point is on the node."""
     x1, y1, x2, y2 = get_node_region_rect(context, node)
     return x1 <= point[0] <= x2 and y1 <= point[1] <= y2
+
+
+def is_geometry_node_editor(area):
+    """Check if the area is a Geometry Nodes editor."""
+    return area.type == 'NODE_EDITOR' and area.spaces.active.tree_type == 'GeometryNodeTree'
+
+
+def is_point_in_area(x, y, area):
+    """Check if a window point is inside the area."""
+    return area.x <= x < area.x + area.width and area.y <= y < area.y + area.height
 
 
 def get_sidebar_position(context):
@@ -241,27 +256,63 @@ class GEONODESGUIDE_OT_ShowTooltip(Operator):
     _last_hover_time = 0
     _last_selection = None  # (tree name, node name) last seen by auto-switch
     _draw_scale = 1.0  # Size factor the tooltip was last drawn at
+    _area_pointer = 0  # The node editor the mouse was last over
     
     def modal(self, context, event):
         """Main event loop."""
+        try:
+            return self.handle_event(context, event)
+        except Exception:
+            # Blender drops an operator that raises, but its drawing and timer would
+            # stay behind and keep failing, so remove them first
+            self.cancel(context)
+            raise
+    
+    def handle_event(self, context, event):
+        """Deal with one event."""
         
         # ESC key handling - two-stage: first close tooltip, then deactivate
         if event.type == 'ESC' and event.value == 'PRESS':
             if self._tooltip_visible:
                 # First ESC: just close the tooltip
                 self.close_tooltip()
-                context.area.tag_redraw()
+                redraw_node_editors(context)
                 return {'RUNNING_MODAL'}
             else:
                 # Second ESC (no tooltip visible): deactivate addon
                 self.cancel(context)
                 return {'CANCELLED'}
         
-        if context.area.type != 'NODE_EDITOR':
-            self.cancel(context)
-            return {'CANCELLED'}
+        # Don't rely on the editor the add-on was started in: maximizing an editor or
+        # switching workspace replaces it, and context.area is then None
+        area = self.find_node_editor(context, event)
+        region = next((r for r in area.regions if r.type == 'WINDOW'), None) if area else None
+        if region is None:
+            self._current_node = None
+            return {'PASS_THROUGH'}
         
-        self._mouse_pos = (event.mouse_region_x, event.mouse_region_y)
+        with context.temp_override(window=context.window, area=area, region=region):
+            return self.handle_editor_event(bpy.context, event)
+    
+    def find_node_editor(self, context, event):
+        """Find the Geometry Nodes editor that an event is about."""
+        if context.window is None:
+            return None
+        editors = [a for a in context.window.screen.areas if is_geometry_node_editor(a)]
+        for area in editors:
+            if is_point_in_area(event.mouse_x, event.mouse_y, area):
+                self._area_pointer = area.as_pointer()
+                return area
+        
+        # The timer keeps following the selection while the mouse is elsewhere
+        if event.type == 'TIMER' and editors:
+            return next((a for a in editors if a.as_pointer() == self._area_pointer), editors[0])
+        return None
+    
+    def handle_editor_event(self, context, event):
+        """Handle an event, with the context set to the node editor it belongs to."""
+        # Measured from the editor's own region, which the event's region values may not be
+        self._mouse_pos = (event.mouse_x - context.region.x, event.mouse_y - context.region.y)
         
         if event.type == 'TIMER':
             self.follow_selection(context)
@@ -394,7 +445,7 @@ class GEONODESGUIDE_OT_ShowTooltip(Operator):
         if not tree or space.tree_type != 'GeometryNodeTree':
             return None
         
-        point = (event.mouse_region_x, event.mouse_region_y)
+        point = self._mouse_pos
         
         # A frame's rectangle covers the nodes inside it, so check frames last
         for node in sorted(tree.nodes, key=lambda n: n.bl_idname == 'NodeFrame'):
@@ -436,7 +487,7 @@ class GEONODESGUIDE_OT_ShowTooltip(Operator):
         GeoNodesGuideState.operator_instance = None
         
         self.report({'INFO'}, "Geo Nodes Guide deactivated")
-        context.area.tag_redraw()
+        redraw_node_editors(context)
     
     # ==========================================================================
     # DRAWING FUNCTIONS
