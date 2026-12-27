@@ -46,6 +46,10 @@ Copy the `geo_nodes_guide` folder to your Blender addons directory.
 
 By default an open guide stays on its node until you dismiss it. Turn on **Auto-Switch to Selected Node** in the same sidebar tab to have the open guide change whenever you select another node. The setting is off by default and is also in the add-on's preferences.
 
+### Guide size
+
+The guide follows Blender's UI scale, including your display scaling. To fine tune it, use **Guide Scale** in the sidebar tab or the add-on's preferences (0.5 to 2.0, default 1.0). It changes only the guide box and its text.
+
 ## Requirements
 
 - Blender 5.0 or newer

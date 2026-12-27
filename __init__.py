@@ -53,6 +53,15 @@ def on_preference_changed(self, context):
     context.preferences.is_dirty = True
 
 
+def on_guide_scale_changed(self, context):
+    """Redraw the node editors so an open guide changes size straight away."""
+    on_preference_changed(self, context)
+    for window in context.window_manager.windows:
+        for area in window.screen.areas:
+            if area.type == 'NODE_EDITOR':
+                area.tag_redraw()
+
+
 class GEONODESGUIDE_Preferences(AddonPreferences):
     """Add-on settings, remembered between Blender sessions."""
     bl_idname = __package__
@@ -65,8 +74,22 @@ class GEONODESGUIDE_Preferences(AddonPreferences):
         update=on_preference_changed,
     )
     
+    guide_scale: bpy.props.FloatProperty(
+        name="Guide Scale",
+        description="Make the guide box and its text bigger or smaller, "
+                    "on top of Blender's own UI scale",
+        default=1.0,
+        min=0.5,
+        max=2.0,
+        step=5,
+        precision=2,
+        subtype='FACTOR',
+        update=on_guide_scale_changed,
+    )
+    
     def draw(self, context):
         self.layout.prop(self, "auto_switch")
+        self.layout.prop(self, "guide_scale")
 
 
 def get_preferences(context):
@@ -100,6 +123,30 @@ def get_selected_node(tree):
         return active
     selected = [node for node in tree.nodes if node.select]
     return selected[0] if len(selected) == 1 else None
+
+
+def get_node_region_rect(context, node):
+    """Get a node's on-screen rectangle as (left, bottom, right, top) in region pixels."""
+    # The view works in UI-scaled units: dimensions already are, locations aren't.
+    # location_absolute also covers nodes inside frames.
+    scale = context.preferences.system.ui_scale
+    left, top = node.location_absolute * scale
+    width, height = node.dimensions
+    bottom = top - height
+    if node.hide:
+        # A collapsed node is drawn centred just below its location, not hanging from it
+        middle = top - 10 * scale
+        top, bottom = middle + height / 2, middle - height / 2
+    view2d = context.region.view2d
+    x1, y1 = view2d.view_to_region(left, bottom, clip=False)
+    x2, y2 = view2d.view_to_region(left + width, top, clip=False)
+    return (x1, y1, x2, y2)
+
+
+def is_point_on_node(context, point, node):
+    """Check if a region point is on the node."""
+    x1, y1, x2, y2 = get_node_region_rect(context, node)
+    return x1 <= point[0] <= x2 and y1 <= point[1] <= y2
 
 
 def get_sidebar_position(context):
@@ -193,6 +240,7 @@ class GEONODESGUIDE_OT_ShowTooltip(Operator):
     _submit_button_rect = None
     _last_hover_time = 0
     _last_selection = None  # (tree name, node name) last seen by auto-switch
+    _draw_scale = 1.0  # Size factor the tooltip was last drawn at
     
     def modal(self, context, event):
         """Main event loop."""
@@ -221,13 +269,13 @@ class GEONODESGUIDE_OT_ShowTooltip(Operator):
         # Handle scroll wheel for tooltip scrolling
         if event.type == 'WHEELUPMOUSE' and self._tooltip_visible:
             if self._tooltip_rect and self.is_point_in_rect(self._mouse_pos, self._tooltip_rect):
-                self._scroll_offset = max(0, self._scroll_offset - 30)
+                self._scroll_offset = max(0, self._scroll_offset - 30 * self._draw_scale)
                 context.area.tag_redraw()
                 return {'RUNNING_MODAL'}
         
         if event.type == 'WHEELDOWNMOUSE' and self._tooltip_visible:
             if self._tooltip_rect and self.is_point_in_rect(self._mouse_pos, self._tooltip_rect):
-                self._scroll_offset = min(self._max_scroll, self._scroll_offset + 30)
+                self._scroll_offset = min(self._max_scroll, self._scroll_offset + 30 * self._draw_scale)
                 context.area.tag_redraw()
                 return {'RUNNING_MODAL'}
         
@@ -321,15 +369,7 @@ class GEONODESGUIDE_OT_ShowTooltip(Operator):
         if node is None:
             return False
         
-        # The view works in UI-scaled units: dimensions already are, locations aren't
-        scale = context.preferences.system.ui_scale
-        left, top = node.location_absolute * scale
-        width, height = node.dimensions
-        view2d = context.region.view2d
-        x1, y1 = view2d.view_to_region(left, top - height, clip=False)
-        x2, y2 = view2d.view_to_region(left + width, top, clip=False)
-        mouse_x, mouse_y = self._mouse_pos
-        return x1 <= mouse_x <= x2 and y1 <= mouse_y <= y2
+        return is_point_on_node(context, self._mouse_pos, node)
     
     def close_tooltip(self):
         """Close the tooltip but keep addon active."""
@@ -350,21 +390,15 @@ class GEONODESGUIDE_OT_ShowTooltip(Operator):
     def get_node_under_mouse(self, context, event):
         """Find node under mouse cursor."""
         space = context.space_data
-        if not space.node_tree or space.tree_type != 'GeometryNodeTree':
+        tree = space.edit_tree  # The open group's tree when inside a group
+        if not tree or space.tree_type != 'GeometryNodeTree':
             return None
         
-        mouse_x, mouse_y = event.mouse_region_x, event.mouse_region_y
-        view2d = context.region.view2d
+        point = (event.mouse_region_x, event.mouse_region_y)
         
-        for node in space.node_tree.nodes:
-            node_left, node_top = node.location[0], node.location[1]
-            node_right = node_left + node.width
-            node_bottom = node_top - node.dimensions.y
-            
-            screen_left, screen_top = view2d.view_to_region(node_left, node_top, clip=False)
-            screen_right, screen_bottom = view2d.view_to_region(node_right, node_bottom, clip=False)
-            
-            if screen_left <= mouse_x <= screen_right and screen_bottom <= mouse_y <= screen_top:
+        # A frame's rectangle covers the nodes inside it, so check frames last
+        for node in sorted(tree.nodes, key=lambda n: n.bl_idname == 'NodeFrame'):
+            if is_point_on_node(context, point, node):
                 return node
         return None
     
@@ -501,48 +535,51 @@ class GEONODESGUIDE_OT_ShowTooltip(Operator):
         # Calculate position - below the sidebar panel with gap
         region = context.region
         
+        # Sizes below are for 100% and multiplied by the scale
+        s = self.get_draw_scale(context)
+        
         # Make box wider - 420px width (extended to the left)
-        box_width = 420
+        box_width = 420 * s
         font_id = 0
         
         # First, calculate content height
-        header_height = 28  # Compact header with just title
-        content_padding = 16  # Gap below header before content starts
+        header_height = 28 * s  # Compact header with just title
+        content_padding = 16 * s  # Gap below header before content starts
         
         # Calculate wrapped description lines
-        blf.size(font_id, 12)
-        desc_lines = self.wrap_text(info["description"], font_id, box_width - 30)
+        blf.size(font_id, 12 * s)
+        desc_lines = self.wrap_text(info["description"], font_id, box_width - 30 * s)
         
         # Calculate wrapped example lines if present
-        blf.size(font_id, 11)
+        blf.size(font_id, 11 * s)
         example_lines = []
         if "example" in info:
-            example_lines = self.wrap_text(info["example"], font_id, box_width - 30)
+            example_lines = self.wrap_text(info["example"], font_id, box_width - 30 * s)
         
         # Calculate total content height
         content_height = 0
-        content_height += len(desc_lines) * 16  # description
-        content_height += 10 + 18  # Common Uses header + gap
-        content_height += len(info.get("common_uses", [])) * 16  # uses
-        content_height += 10 + 18  # Pitfalls header + gap
-        content_height += len(info.get("pitfalls", [])) * 16  # pitfalls
+        content_height += len(desc_lines) * 16 * s  # description
+        content_height += (10 + 18) * s  # Common Uses header + gap
+        content_height += len(info.get("common_uses", [])) * 16 * s  # uses
+        content_height += (10 + 18) * s  # Pitfalls header + gap
+        content_height += len(info.get("pitfalls", [])) * 16 * s  # pitfalls
         if "commonly_used_with" in info:
-            content_height += 10 + 18  # Often Combined With header + gap
-            content_height += min(4, len(info["commonly_used_with"])) * 16  # items
+            content_height += (10 + 18) * s  # Often Combined With header + gap
+            content_height += min(4, len(info["commonly_used_with"])) * 16 * s  # items
         if "example" in info:
-            content_height += 10 + 18  # Example header + gap
-            content_height += len(example_lines) * 16  # example lines
-        content_height += 15  # bottom padding
+            content_height += (10 + 18) * s  # Example header + gap
+            content_height += len(example_lines) * 16 * s  # example lines
+        content_height += 15 * s  # bottom padding
         
         # Calculate box height based on content
         total_height = header_height + content_padding + content_height
         
         # Position - below the sidebar panel (account for feedback button)
-        x = region.width - box_width - 25  # Align right edge with sidebar
+        x = region.width - box_width - self.get_right_margin(context)  # Align right edge with sidebar
         y = self.get_tooltip_top(context)
         
         # Set box height to fit content, but cap at available space
-        available_height = y - 20
+        available_height = y - 20 * s
         box_height = min(total_height, available_height)
         
         # Make sure box fits
@@ -560,8 +597,8 @@ class GEONODESGUIDE_OT_ShowTooltip(Operator):
         self.draw_box(x, y, box_width, header_height, (0.08, 0.08, 0.08, 0.98))
         
         # Draw close button
-        close_size = 18
-        close_x, close_y = x + box_width - close_size - 6, y - 5
+        close_size = 18 * s
+        close_x, close_y = x + box_width - close_size - 6 * s, y - 5 * s
         self._close_button_rect = (close_x, close_y, close_size, close_size)
         
         mx, my = self._mouse_pos
@@ -569,132 +606,132 @@ class GEONODESGUIDE_OT_ShowTooltip(Operator):
         self.draw_box(close_x, close_y, close_size, close_size, 
                      (0.8, 0.2, 0.2, 0.9) if hovering_close else (0.3, 0.3, 0.3, 0.7))
         
-        blf.position(font_id, close_x + 4, close_y - 14, 0)
-        blf.size(font_id, 12)
+        blf.position(font_id, close_x + 4 * s, close_y - 14 * s, 0)
+        blf.size(font_id, 12 * s)
         blf.color(font_id, 1, 1, 1, 1)
         blf.draw(font_id, "✕")
         
         # Draw title - centered vertically in header
-        blf.position(font_id, x + 10, y - 18, 0)
-        blf.size(font_id, 13)
+        blf.position(font_id, x + 10 * s, y - 18 * s, 0)
+        blf.size(font_id, 13 * s)
         blf.color(font_id, 0.3, 0.7, 1, 1)
         title = info["display_name"]
         blf.draw(font_id, title)
         
         # Content area starts here (below header with padding)
         content_top = y - header_height - content_padding
-        visible_height = box_height - header_height - 20
+        visible_height = box_height - header_height - 20 * s
         scroll = self._scroll_offset
         
         # Calculate content width (leaving space for scrollbar)
-        content_width = box_width - 20
+        content_width = box_width - 20 * s
         
         # Bottom boundary for clipping
-        content_bottom_boundary = y - box_height + 5
+        content_bottom_boundary = y - box_height + 5 * s
         
         # Track y position for all content
         y_pos = content_top + scroll
         
         # Draw description
-        blf.size(font_id, 12)
+        blf.size(font_id, 12 * s)
         blf.color(font_id, 0.85, 0.85, 0.85, 1)
         for line in desc_lines:
             if y_pos > content_bottom_boundary and y_pos <= content_top:
-                blf.position(font_id, x + 10, y_pos, 0)
+                blf.position(font_id, x + 10 * s, y_pos, 0)
                 blf.draw(font_id, line)
-            y_pos -= 16
+            y_pos -= 16 * s
         
         # Draw Common Uses
-        y_pos -= 10
+        y_pos -= 10 * s
         if y_pos > content_bottom_boundary and y_pos <= content_top:
-            blf.position(font_id, x + 8, y_pos, 0)
-            blf.size(font_id, 13)
+            blf.position(font_id, x + 8 * s, y_pos, 0)
+            blf.size(font_id, 13 * s)
             blf.color(font_id, 0.5, 1, 0.5, 1)
             blf.draw(font_id, "✓ Common Uses:")
-        y_pos -= 18
-        blf.size(font_id, 11)
+        y_pos -= 18 * s
+        blf.size(font_id, 11 * s)
         blf.color(font_id, 0.75, 0.75, 0.75, 1)
         for use in info["common_uses"]:
             if y_pos > content_bottom_boundary and y_pos <= content_top:
-                blf.position(font_id, x + 15, y_pos, 0)
+                blf.position(font_id, x + 15 * s, y_pos, 0)
                 blf.draw(font_id, "• " + use)
-            y_pos -= 16
+            y_pos -= 16 * s
         
         # Draw Pitfalls
-        y_pos -= 10
+        y_pos -= 10 * s
         if y_pos > content_bottom_boundary and y_pos <= content_top:
-            blf.position(font_id, x + 8, y_pos, 0)
-            blf.size(font_id, 13)
+            blf.position(font_id, x + 8 * s, y_pos, 0)
+            blf.size(font_id, 13 * s)
             blf.color(font_id, 1, 0.6, 0.3, 1)
             blf.draw(font_id, "⚠ Pitfalls:")
-        y_pos -= 18
-        blf.size(font_id, 11)
+        y_pos -= 18 * s
+        blf.size(font_id, 11 * s)
         blf.color(font_id, 1, 0.8, 0.6, 1)
         for pit in info["pitfalls"]:
             if y_pos > content_bottom_boundary and y_pos <= content_top:
-                blf.position(font_id, x + 15, y_pos, 0)
+                blf.position(font_id, x + 15 * s, y_pos, 0)
                 blf.draw(font_id, "• " + pit)
-            y_pos -= 16
+            y_pos -= 16 * s
         
         # Draw Often Combined With section
         if "commonly_used_with" in info:
-            y_pos -= 10
+            y_pos -= 10 * s
             if y_pos > content_bottom_boundary and y_pos <= content_top:
-                blf.position(font_id, x + 8, y_pos, 0)
-                blf.size(font_id, 13)
+                blf.position(font_id, x + 8 * s, y_pos, 0)
+                blf.size(font_id, 13 * s)
                 blf.color(font_id, 0.4, 0.8, 1, 1)
                 blf.draw(font_id, "🔗 Often Combined With:")
-            y_pos -= 18
-            blf.size(font_id, 11)
+            y_pos -= 18 * s
+            blf.size(font_id, 11 * s)
             blf.color(font_id, 0.7, 0.85, 1, 1)
             for node_name, reason in info["commonly_used_with"][:4]:
                 if y_pos > content_bottom_boundary and y_pos <= content_top:
-                    blf.position(font_id, x + 15, y_pos, 0)
+                    blf.position(font_id, x + 15 * s, y_pos, 0)
                     text = f"• {node_name} - {reason}"
                     blf.draw(font_id, text)
-                y_pos -= 16
+                y_pos -= 16 * s
         
         # Draw Real World Example section
         if "example" in info:
-            y_pos -= 10
+            y_pos -= 10 * s
             if y_pos > content_bottom_boundary and y_pos <= content_top:
-                blf.position(font_id, x + 8, y_pos, 0)
-                blf.size(font_id, 13)
+                blf.position(font_id, x + 8 * s, y_pos, 0)
+                blf.size(font_id, 13 * s)
                 blf.color(font_id, 1, 0.8, 0.4, 1)
                 blf.draw(font_id, "💡 Real World Example:")
-            y_pos -= 18
-            blf.size(font_id, 11)
+            y_pos -= 18 * s
+            blf.size(font_id, 11 * s)
             blf.color(font_id, 0.85, 0.85, 0.75, 1)
-            example_lines = self.wrap_text(info["example"], font_id, content_width - 10)
+            example_lines = self.wrap_text(info["example"], font_id, content_width - 10 * s)
             for line in example_lines:
                 if y_pos > content_bottom_boundary and y_pos <= content_top:
-                    blf.position(font_id, x + 10, y_pos, 0)
+                    blf.position(font_id, x + 10 * s, y_pos, 0)
                     blf.draw(font_id, line)
-                y_pos -= 16
+                y_pos -= 16 * s
         
         # Add padding at bottom
-        y_pos -= 5
+        y_pos -= 5 * s
         
         # Calculate max scroll based on actual content
         content_bottom = y_pos - scroll  # Actual bottom position without scroll
         total_content_height = content_top - content_bottom
-        self._max_scroll = max(0, total_content_height - visible_height + 5)
+        self._max_scroll = max(0, total_content_height - visible_height + 5 * s)
         
         # Clamp scroll offset
         self._scroll_offset = max(0, min(self._scroll_offset, self._max_scroll))
         
         # Draw scroll indicator if needed
         if self._max_scroll > 0:
-            track_height = visible_height - 10
+            track_height = visible_height - 10 * s
             scroll_ratio = visible_height / total_content_height
-            scroll_bar_height = max(30, track_height * scroll_ratio)
+            scroll_bar_height = max(30 * s, track_height * scroll_ratio)
             scroll_progress = self._scroll_offset / self._max_scroll if self._max_scroll > 0 else 0
-            scroll_bar_y = y - header_height - 5 - (track_height - scroll_bar_height) * scroll_progress
+            scroll_bar_y = y - header_height - 5 * s - (track_height - scroll_bar_height) * scroll_progress
             
             # Scroll track
-            self.draw_box(x + box_width - 10, y - header_height, 6, track_height, (0.2, 0.2, 0.2, 0.5))
+            self.draw_box(x + box_width - 10 * s, y - header_height, 6 * s, track_height, (0.2, 0.2, 0.2, 0.5))
             # Scroll thumb
-            self.draw_box(x + box_width - 10, scroll_bar_y, 6, scroll_bar_height, (0.5, 0.5, 0.5, 0.9))
+            self.draw_box(x + box_width - 10 * s, scroll_bar_y, 6 * s, scroll_bar_height, (0.5, 0.5, 0.5, 0.9))
     
     def wrap_text(self, text, font_id, max_width):
         """Wrap text to fit within max_width."""
@@ -718,18 +755,34 @@ class GEONODESGUIDE_OT_ShowTooltip(Operator):
     
     def get_tooltip_top(self, context):
         """Top edge of the tooltip: just below the sidebar panel, which grows with UI scale."""
-        return context.region.height - int(155 * context.preferences.system.ui_scale)
+        return context.region.height - int(180 * context.preferences.system.ui_scale)
+    
+    def get_right_margin(self, context):
+        """Gap between the tooltip and the region's right edge, clear of the sidebar tabs."""
+        return 25 * context.preferences.system.ui_scale
+    
+    def get_draw_scale(self, context):
+        """Size factor for the tooltip: Blender's UI scale times the user's Guide Scale."""
+        scale = context.preferences.system.ui_scale * get_preferences(context).guide_scale
+        # Never wider than the editor
+        scale = min(scale, max(0.5, (context.region.width - 20) / 420))
+        if scale != self._draw_scale:
+            # Keep the same place in the text when the size changes
+            self._scroll_offset *= scale / self._draw_scale
+            self._draw_scale = scale
+        return scale
     
     def draw_basic_tooltip(self, context, node_name, bl_idname=""):
         """Draw a simple tooltip for undocumented nodes."""
         region = context.region
         
         # Match main tooltip sizing
-        box_width = 420
-        box_height = 100
+        s = self.get_draw_scale(context)
+        box_width = 420 * s
+        box_height = 100 * s
         
         # Position: same as main tooltip (lower to account for Submit Feedback button)
-        x = region.width - box_width - 25  # Align right edge with sidebar
+        x = region.width - box_width - self.get_right_margin(context)  # Align right edge with sidebar
         y = self.get_tooltip_top(context)
         
         if x < 10:
@@ -741,11 +794,11 @@ class GEONODESGUIDE_OT_ShowTooltip(Operator):
         
         # Draw background
         self.draw_box(x, y, box_width, box_height, (0.12, 0.12, 0.12, 0.98))
-        self.draw_box(x, y, box_width, 28, (0.08, 0.08, 0.08, 0.98))
+        self.draw_box(x, y, box_width, 28 * s, (0.08, 0.08, 0.08, 0.98))
         
         # Draw close button
-        close_size = 18
-        close_x, close_y = x + box_width - close_size - 6, y - 5
+        close_size = 18 * s
+        close_x, close_y = x + box_width - close_size - 6 * s, y - 5 * s
         self._close_button_rect = (close_x, close_y, close_size, close_size)
         
         mx, my = self._mouse_pos
@@ -753,14 +806,14 @@ class GEONODESGUIDE_OT_ShowTooltip(Operator):
         self.draw_box(close_x, close_y, close_size, close_size, 
                      (0.8, 0.2, 0.2, 0.9) if hovering_close else (0.3, 0.3, 0.3, 0.7))
         
-        blf.position(font_id, close_x + 4, close_y - 14, 0)
-        blf.size(font_id, 12)
+        blf.position(font_id, close_x + 4 * s, close_y - 14 * s, 0)
+        blf.size(font_id, 12 * s)
         blf.color(font_id, 1, 1, 1, 1)
         blf.draw(font_id, "✕")
         
         # Draw title - centered in header
-        blf.position(font_id, x + 10, y - 18, 0)
-        blf.size(font_id, 13)
+        blf.position(font_id, x + 10 * s, y - 18 * s, 0)
+        blf.size(font_id, 13 * s)
         blf.color(font_id, 0.3, 0.7, 1, 1)
         # Truncate if too long
         if len(node_name) > 35:
@@ -768,15 +821,15 @@ class GEONODESGUIDE_OT_ShowTooltip(Operator):
         blf.draw(font_id, node_name)
         
         # Draw message
-        blf.position(font_id, x + 10, y - 50, 0)
-        blf.size(font_id, 11)
+        blf.position(font_id, x + 10 * s, y - 50 * s, 0)
+        blf.size(font_id, 11 * s)
         blf.color(font_id, 0.7, 0.7, 0.7, 1)
         blf.draw(font_id, "Documentation coming soon!")
         
         # Draw bl_idname for debugging
         if bl_idname:
-            blf.position(font_id, x + 10, y - 70, 0)
-            blf.size(font_id, 9)
+            blf.position(font_id, x + 10 * s, y - 70 * s, 0)
+            blf.size(font_id, 9 * s)
             blf.color(font_id, 0.5, 0.7, 0.5, 1)
             blf.draw(font_id, f"Node ID: {bl_idname}")
     
@@ -831,7 +884,9 @@ class GEONODESGUIDE_PT_Panel(Panel):
         else:
             row.operator("geonodesguide.show_tooltip", text="Activate Hover Help", icon='HIDE_ON')
         
-        layout.prop(get_preferences(context), "auto_switch")
+        preferences = get_preferences(context)
+        layout.prop(preferences, "auto_switch")
+        layout.prop(preferences, "guide_scale")
         
         # Submit Feedback button (only show when there's a current node)
         if GeoNodesGuideState.current_node_name:
