@@ -2,6 +2,8 @@
 
 A Blender addon that shows instant documentation when you hover over Geometry Nodes.
 
+> **Modified version.** This is a fork of [Geo Nodes Guide](https://github.com/addonyte/geo-nodes-guide) by Addonyte, modified by [TheMaxStrange](https://github.com/TheMaxStrange) since 2026-12-27. It is released under the same GPL-3.0-or-later license.
+
 ![Blender](https://img.shields.io/badge/Blender-5.0+-orange)
 ![License](https://img.shields.io/badge/License-GPL--3.0--or--later-blue)
 ![Nodes](https://img.shields.io/badge/Nodes%20Documented-332-green)

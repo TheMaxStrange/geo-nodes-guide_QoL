@@ -8,6 +8,13 @@ VERSION 0.1:
 - Tooltip stays visible until ESC is pressed
 - Toggle button to activate/deactivate
 - Fixed position below sidebar panel
+
+SPDX-License-Identifier: GPL-3.0-or-later
+
+This is a modified version of Geo Nodes Guide by Addonyte
+(https://github.com/addonyte/geo-nodes-guide).
+Modified by TheMaxStrange since 2026-12-27; the git history lists every change:
+https://github.com/TheMaxStrange/geo-nodes-guide_QoL
 """
 
 bl_info = {
