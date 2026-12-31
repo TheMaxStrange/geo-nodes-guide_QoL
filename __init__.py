@@ -270,6 +270,10 @@ class GEONODESGUIDE_OT_ShowTooltip(Operator):
     
     def handle_event(self, context, event):
         """Deal with one event."""
+        # Turned off with the button. Blender keeps an operator until it says that it is
+        # done, and this one would go on taking the scroll wheel where its box was.
+        if self._handle is None:
+            return {'FINISHED', 'PASS_THROUGH'}
         
         # ESC key handling - two-stage: first close tooltip, then deactivate
         if event.type == 'ESC' and event.value == 'PRESS':
